@@ -16,12 +16,25 @@ from src.data.cleaning import (
 from src.data.loader import (
     load_multiple_pgn_files,
     load_multiple_temperature_files,
-    load_nasa_power_temperature,
-    load_pgn_interval_data,
 )
 from src.data.schemas import AppConfig, EquipmentEvent
-from src.data.temperature_api import fetch_temperature_range
+from src.data.temperature_api import daily_from_hourly, fetch_hourly_temperature
 from src.analysis.cost import compute_electricity_rate
+
+
+@st.cache_data(show_spinner=False)
+def _load_usage(files: tuple) -> pd.DataFrame:
+    return load_multiple_pgn_files(list(files))
+
+
+@st.cache_data(show_spinner=False)
+def _load_temps(files: tuple) -> pd.DataFrame:
+    return load_multiple_temperature_files(list(files))
+
+
+@st.cache_data(show_spinner=False)
+def _fetch_hourly_cached(lat: float, lon: float, start: date, end: date) -> pd.DataFrame:
+    return fetch_hourly_temperature(lat, lon, start, end)
 
 
 def render_sidebar() -> dict:
@@ -31,6 +44,7 @@ def render_sidebar() -> dict:
         "interval_df": None,
         "daily_df": None,
         "merged_df": None,
+        "hourly_temp_df": None,
         "events": [],
         "config": AppConfig(),
     }
@@ -66,7 +80,11 @@ def render_sidebar() -> dict:
 
     # Load usage data
     if usage_files:
-        interval_df = load_multiple_pgn_files(usage_files)
+        interval_df = (
+            _load_usage(tuple(usage_files))
+            if all(isinstance(f, str) for f in usage_files)
+            else load_multiple_pgn_files(usage_files)
+        )
         state["interval_df"] = interval_df
         daily_df = aggregate_to_daily(interval_df)
         state["daily_df"] = daily_df
@@ -80,7 +98,11 @@ def render_sidebar() -> dict:
     # Load temperature data
     temp_df = None
     if temp_files:
-        temp_df = load_multiple_temperature_files(temp_files)
+        temp_df = (
+            _load_temps(tuple(temp_files))
+            if all(isinstance(f, str) for f in temp_files)
+            else load_multiple_temperature_files(temp_files)
+        )
         st.sidebar.caption(f"Temperature: {len(temp_df)} days loaded")
 
     # Open-Meteo fetch
@@ -95,20 +117,29 @@ def render_sidebar() -> dict:
         daily = state["daily_df"]
         start = daily["date"].min().date()
         end = daily["date"].max().date()
-        with st.sidebar.spinner("Fetching temperature data..."):
+        with st.sidebar.spinner("Fetching hourly temperature data..."):
             try:
-                api_temp = fetch_temperature_range(lat, lon, start, end)
-                if temp_df is not None:
-                    temp_df = pd.concat([temp_df, api_temp], ignore_index=True)
-                    temp_df = temp_df.dropna(subset=["temp_c"]).drop_duplicates(
-                        subset=["date"], keep="last"
-                    )
-                    temp_df = temp_df.sort_values("date").reset_index(drop=True)
-                else:
-                    temp_df = api_temp
-                st.sidebar.success(f"Fetched {len(api_temp)} days of temperature data")
+                hourly = _fetch_hourly_cached(round(lat, 2), round(lon, 2), start, end)
+                # Keep across reruns; before this, fetched temperatures vanished on the
+                # next widget interaction (e.g. pressing "Fit model").
+                st.session_state["hourly_temp_df"] = hourly
+                st.sidebar.success(f"Fetched {len(hourly):,} hours of temperature data")
             except Exception as e:
                 st.sidebar.error(f"API error: {e}")
+
+    hourly = st.session_state.get("hourly_temp_df")
+    if hourly is not None and not hourly.empty:
+        state["hourly_temp_df"] = hourly
+        api_daily = daily_from_hourly(hourly)
+        if temp_df is not None:
+            temp_df = pd.concat([temp_df, api_daily], ignore_index=True)
+            temp_df = temp_df.dropna(subset=["temp_c"]).drop_duplicates(
+                subset=["date"], keep="last"
+            )
+            temp_df = temp_df.sort_values("date").reset_index(drop=True)
+        else:
+            temp_df = api_daily
+        st.sidebar.caption(f"Hourly temperatures: {len(hourly):,} hours (Open-Meteo)")
 
     # Merge data
     if state["daily_df"] is not None and temp_df is not None:

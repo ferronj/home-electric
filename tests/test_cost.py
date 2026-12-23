@@ -2,36 +2,13 @@
 
 import pytest
 import pandas as pd
-import numpy as np
 
 from src.analysis.cost import (
     compute_electricity_rate,
     estimate_annual_savings,
     compute_roi_payback,
-    compute_savings_from_full_model_result,
-    compute_temperature_normalized_savings,
     compute_cumulative_savings,
 )
-
-
-def _fake_full_model_result(before_k_heat: float, after_k_heat: float) -> dict:
-    return {
-        "type": "full_temperature",
-        "params": {
-            "setpoint": 60.0,
-            "baseload": {"mean": 14.3},
-            "periods": {
-                "Baseline": {
-                    "k_heat_mean": before_k_heat,
-                    "k_cool_mean": 0.61,
-                },
-                "After Heat Pump": {
-                    "k_heat_mean": after_k_heat,
-                    "k_cool_mean": 0.61,
-                },
-            },
-        },
-    }
 
 
 def test_compute_electricity_rate():
@@ -67,94 +44,6 @@ def test_compute_roi_no_savings():
     assert result["simple_payback_years"] == float("inf")
 
 
-def test_compute_temperature_normalized_savings():
-    before_params = {"k_heat": 2.25, "k_cool": 0.61, "baseload": 14.3}
-    after_params = {"k_heat": 0.71, "k_cool": 0.61, "baseload": 14.3}
-
-    # Simulate a year of temperatures (mostly cold for Portland)
-    temps = pd.Series([45.0] * 180 + [75.0] * 185)  # 365 days
-
-    result = compute_temperature_normalized_savings(
-        before_params, after_params, temps, setpoint=60.0, rate_per_kwh=0.154
-    )
-
-    # k_heat dropped from 2.25 to 0.71, so savings should be significant on cold days
-    assert result["annual_kwh_saved"] > 0
-    assert result["annual_cost_saved"] > 0
-
-
-def test_compute_savings_from_full_model_result_basic():
-    result = _fake_full_model_result(before_k_heat=2.25, after_k_heat=0.71)
-    daily_df = pd.DataFrame({
-        "temp_f": [45.0] * 180 + [75.0] * 185,
-    })
-
-    out = compute_savings_from_full_model_result(
-        result, daily_df, rate_per_kwh=0.154, setpoint=60.0
-    )
-
-    assert out is not None
-    assert out["annual_kwh_saved"] > 0
-    assert out["annual_cost_saved"] > 0
-    assert out["before_period"] == "Baseline"
-    assert out["after_period"] == "After Heat Pump"
-    assert out["n_temp_days_used"] == 365
-
-
-def test_compute_savings_from_full_model_result_returns_none_for_wrong_type():
-    daily_df = pd.DataFrame({"temp_f": [45.0, 75.0]})
-
-    assert compute_savings_from_full_model_result(
-        {"type": "simple_normal", "params": {}}, daily_df, rate_per_kwh=0.154
-    ) is None
-    assert compute_savings_from_full_model_result(
-        {}, daily_df, rate_per_kwh=0.154
-    ) is None
-    assert compute_savings_from_full_model_result(
-        None, daily_df, rate_per_kwh=0.154
-    ) is None
-
-
-def test_compute_savings_from_full_model_result_handles_single_period():
-    result = {
-        "type": "full_temperature",
-        "params": {
-            "baseload": {"mean": 14.3},
-            "periods": {
-                "Baseline": {"k_heat_mean": 2.25, "k_cool_mean": 0.61},
-            },
-        },
-    }
-    daily_df = pd.DataFrame({"temp_f": [45.0, 75.0]})
-
-    assert compute_savings_from_full_model_result(
-        result, daily_df, rate_per_kwh=0.154
-    ) is None
-
-
-def test_compute_savings_from_full_model_result_scales_short_series():
-    result = _fake_full_model_result(before_k_heat=2.25, after_k_heat=0.71)
-    short_df = pd.DataFrame({"temp_f": [45.0] * 30})
-
-    out = compute_savings_from_full_model_result(
-        result, short_df, rate_per_kwh=0.154, setpoint=60.0
-    )
-
-    assert out is not None
-    assert out["n_temp_days_used"] == 30
-    # 30 cold days scaled to 365 should still produce a sensible positive number
-    assert out["annual_kwh_saved"] > 0
-
-
-def test_compute_savings_from_full_model_result_missing_temp_column():
-    result = _fake_full_model_result(before_k_heat=2.25, after_k_heat=0.71)
-    no_temp_df = pd.DataFrame({"usage_kwh": [10.0, 20.0]})
-
-    assert compute_savings_from_full_model_result(
-        result, no_temp_df, rate_per_kwh=0.154
-    ) is None
-
-
 def test_compute_cumulative_savings():
     df = pd.DataFrame({
         "date": pd.to_datetime(["2024-11-05", "2024-11-06", "2024-11-07", "2024-11-08"]),
@@ -169,53 +58,8 @@ def test_compute_cumulative_savings():
     assert result["cumulative_saving"].iloc[2] == 2.0 + 2.5 + 1.5  # sum of savings
 
 
-class TestSavingsDirectionAndAttribution:
-    """Regression tests for the flipped savings sign and whole-house ROI attribution."""
-
-    @staticmethod
-    def _full_result(order):
-        periods = {
-            "Baseline": {"k_heat_mean": 2.2, "k_cool_mean": 0.6},
-            "After Heat Pump": {"k_heat_mean": 0.7, "k_cool_mean": 0.5},
-        }
-        return {
-            "type": "full_temperature",
-            "params": {
-                "setpoint": 60.0,
-                "baseload": {"mean": 14.0},
-                "periods": {k: periods[k] for k in order},
-            },
-        }
-
-    def test_chronological_order_gives_positive_savings(self):
-        from src.analysis.cost import compute_savings_from_full_model_result
-
-        df = pd.DataFrame({"temp_f": np.linspace(30, 80, 365)})
-        res = compute_savings_from_full_model_result(
-            self._full_result(["Baseline", "After Heat Pump"]), df, rate_per_kwh=0.157
-        )
-        assert res["before_period"] == "Baseline"
-        assert res["annual_kwh_saved"] > 0
-
-    def test_uses_model_setpoint(self):
-        from src.analysis.cost import compute_savings_from_full_model_result
-
-        df = pd.DataFrame({"temp_f": np.full(365, 62.0)})
-        result = self._full_result(["Baseline", "After Heat Pump"])
-        result["params"]["setpoint"] = 65.0  # 62F is heating at 65F, cooling at 60F
-        res = compute_savings_from_full_model_result(result, df, rate_per_kwh=0.157)
-        expected = (2.2 - 0.7) * 3.0 * 365
-        assert res["annual_kwh_saved"] == pytest.approx(expected)
-
-    def test_annual_usage_by_period_keeps_order(self):
-        from src.analysis.cost import annual_usage_by_period_from_full_model
-
-        df = pd.DataFrame({"temp_f": np.linspace(30, 80, 365)})
-        out = annual_usage_by_period_from_full_model(
-            self._full_result(["Baseline", "After Heat Pump"]), df
-        )
-        assert list(out) == ["Baseline", "After Heat Pump"]
-        assert out["Baseline"] > out["After Heat Pump"]
+class TestPerEventRoi:
+    """Each install is credited only with its own step change."""
 
     def test_per_event_roi_credits_each_install_separately(self):
         from datetime import date

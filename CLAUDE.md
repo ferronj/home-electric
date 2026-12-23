@@ -15,8 +15,9 @@ Streamlit app analyzing home electricity usage before/after heat pump and heat p
 - `src/` — pure logic, no Streamlit dependency (testable independently)
   - `src/data/` — loader.py, cleaning.py, temperature_api.py, schemas.py
   - `src/analysis/` — daily_usage.py, cost.py, events.py
-  - `src/models/` — base.py, simple_normal.py, piecewise_linear.py, full_model.py, diagnostics.py
-  - `src/viz/` — plots.py (dashboard), model_plots.py (Bayesian results)
+  - `src/models/` — signature.py (numpy: inputs, degree-day tables, predictions; no PyMC), energy_model.py (the one PyMC model)
+  - `src/analysis/savings.py` — normal-year degree-days, per-install savings/payback with intervals, counterfactual cumulative savings
+  - `src/viz/` — plots.py (dashboard), model_plots.py (energy signature, PPC, counterfactual, trace)
 - `app/` — Streamlit UI code only
   - `app/main.py` — entry point with tabs (Dashboard, Bayesian Modeling)
   - `app/pages/` — dashboard.py, modeling.py (tab content, NOT Streamlit multipage)
@@ -24,7 +25,7 @@ Streamlit app analyzing home electricity usage before/after heat pump and heat p
 - `data/raw/` — user-uploaded CSVs (gitignored)
 - `data/processed/` — cached parquet files (gitignored)
 - `data/events.json` — equipment install events (tracked in git)
-- `tests/` — pytest tests (22 fast + 7 model smoke tests)
+- `tests/` — pytest; `tests/synthetic.py` generates a house with known parameters for recovery tests
 - `notebooks/` — original Jupyter notebook (reference only)
 - `.streamlit/config.toml` — Streamlit config (headless, no sidebar nav)
 
@@ -38,18 +39,21 @@ Streamlit app analyzing home electricity usage before/after heat pump and heat p
 - Default setpoint: 60F
 - Electricity rate: ~$0.157/kWh (derived from data, user-overridable)
 
-## Key Model Results (from notebook, verified in app)
-- Baseline daily usage: ~34.5 kWh/day (notebook: 34.9 before temp averaging)
-- After Heat Pump: ~28.7 kWh/day (notebook: 28.5)
-- Piecewise linear (before): k_heat=2.25, k_cool=0.61, baseload=14.3 kWh
-- Full model: k_heat dropped 2.23 -> 0.71 after install
+## The model (src/models/energy_model.py)
+One model, long format (one row per day), all periods at once:
+- `HDD_d(tau) = mean_h max(0, tau - T_h)`, `CDD_d` likewise; hourly temps when available (Open-Meteo), daily mean otherwise
+- `mu_d = base[p] + k_heat[p]*HDD_d + k_cool[p]*CDD_d`; `usage ~ StudentT(nu, mu, sigma[p]*sqrt(mu/mean_usage))`
+- `tau` (balance point) estimated and shared across periods; installs change slopes and baseload
+- HDD/CDD are tabulated on a 0.25F tau grid and linearly interpolated inside the model (exact up to grid error, O(days) per gradient)
+- Savings: posterior draws x normal-year degree-days (10-year Open-Meteo hourly normal, fallback: the data's own weather). Install k is credited annual(period k-1) - annual(period k)
+- Old notebook-era numbers for reference: baseline k_heat ~2.2, after heat pump ~0.7 kWh/F-day
 
 ## Conventions
 - Use `uv run` to execute commands
 - Venv at `.venv/` (shared with worktrees)
-- Tests: `uv run pytest` (fast) or `uv run pytest tests/test_models.py` (slow, ~70s)
+- Tests: `uv run pytest` (~15s, includes a parameter-recovery fit)
 - All viz in app uses Plotly, not matplotlib
-- Period ordering: "Baseline" always first, then "After {event}" in date order
+- Period ordering: "Baseline" always first, then "After {event}" in date order. Use `src.data.cleaning.period_order`, never `sorted()` (alphabetical puts Baseline last)
 - Plotly vlines on subplots: use add_shape + add_annotation, NOT add_vline (broken with make_subplots)
 
 ## Gotchas
@@ -57,13 +61,14 @@ Streamlit app analyzing home electricity usage before/after heat pump and heat p
 - Plotly `add_vline` with `annotation_text` on `make_subplots` causes TypeError — use shapes instead
 - Streamlit auto-detects `app/pages/` as multipage — disable with `showSidebarNavigation = false`
 - numpy bool (np.True_) is not Python bool — use `==` not `is` in assertions
-- The simple before/after savings comparison is misleading with limited post-install data during winter — the dashboard now also surfaces a temperature-normalized number from the Full Temperature model when one has been run on the Bayesian Modeling tab
+- The simple before/after savings comparison is confounded by weather — once the energy model is fit, the dashboard switches to weather-normalized per-install savings with intervals
+- Event costs in data/events.json must load as floats (`load_events` coerces); Streamlit's number_input raises on str or mixed int/float
 
 ## Running
 ```bash
 uv run streamlit run app/main.py
 uv run pytest
-uv run pytest tests/test_models.py  # slow: ~70s
+uv run pytest tests/test_energy_model.py  # recovery test only
 ```
 
 ## Deployment (Streamlit Community Cloud)
