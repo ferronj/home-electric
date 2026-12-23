@@ -1,5 +1,6 @@
 """Tests for cost analysis functions."""
 
+import pytest
 import pandas as pd
 import numpy as np
 
@@ -166,3 +167,85 @@ def test_compute_cumulative_savings():
     assert len(result) == 3  # only after event date
     assert result["daily_saving"].iloc[0] == 2.0  # 6.0 - 4.0
     assert result["cumulative_saving"].iloc[2] == 2.0 + 2.5 + 1.5  # sum of savings
+
+
+class TestSavingsDirectionAndAttribution:
+    """Regression tests for the flipped savings sign and whole-house ROI attribution."""
+
+    @staticmethod
+    def _full_result(order):
+        periods = {
+            "Baseline": {"k_heat_mean": 2.2, "k_cool_mean": 0.6},
+            "After Heat Pump": {"k_heat_mean": 0.7, "k_cool_mean": 0.5},
+        }
+        return {
+            "type": "full_temperature",
+            "params": {
+                "setpoint": 60.0,
+                "baseload": {"mean": 14.0},
+                "periods": {k: periods[k] for k in order},
+            },
+        }
+
+    def test_chronological_order_gives_positive_savings(self):
+        from src.analysis.cost import compute_savings_from_full_model_result
+
+        df = pd.DataFrame({"temp_f": np.linspace(30, 80, 365)})
+        res = compute_savings_from_full_model_result(
+            self._full_result(["Baseline", "After Heat Pump"]), df, rate_per_kwh=0.157
+        )
+        assert res["before_period"] == "Baseline"
+        assert res["annual_kwh_saved"] > 0
+
+    def test_uses_model_setpoint(self):
+        from src.analysis.cost import compute_savings_from_full_model_result
+
+        df = pd.DataFrame({"temp_f": np.full(365, 62.0)})
+        result = self._full_result(["Baseline", "After Heat Pump"])
+        result["params"]["setpoint"] = 65.0  # 62F is heating at 65F, cooling at 60F
+        res = compute_savings_from_full_model_result(result, df, rate_per_kwh=0.157)
+        expected = (2.2 - 0.7) * 3.0 * 365
+        assert res["annual_kwh_saved"] == pytest.approx(expected)
+
+    def test_annual_usage_by_period_keeps_order(self):
+        from src.analysis.cost import annual_usage_by_period_from_full_model
+
+        df = pd.DataFrame({"temp_f": np.linspace(30, 80, 365)})
+        out = annual_usage_by_period_from_full_model(
+            self._full_result(["Baseline", "After Heat Pump"]), df
+        )
+        assert list(out) == ["Baseline", "After Heat Pump"]
+        assert out["Baseline"] > out["After Heat Pump"]
+
+    def test_per_event_roi_credits_each_install_separately(self):
+        from datetime import date
+
+        from src.analysis.cost import compute_per_event_roi
+        from src.data.schemas import EquipmentEvent
+
+        events = [
+            EquipmentEvent("heat_pump", "Heat Pump", date(2024, 11, 6), equipment_cost=17000.0),
+            EquipmentEvent("water_heater", "Water Heater", date(2025, 8, 28), equipment_cost=4200.0),
+        ]
+        periods = ["Baseline", "After Heat Pump", "After Water Heater"]
+        annual = {"Baseline": 11000.0, "After Heat Pump": 6500.0, "After Water Heater": 5000.0}
+        rows = {r["install"]: r for r in compute_per_event_roi(periods, events, annual, 0.20)}
+
+        assert rows["Heat Pump"]["annual_kwh_saved"] == pytest.approx(4500.0)
+        assert rows["Heat Pump"]["payback_years"] == pytest.approx(17000 / 900)
+        assert rows["Water Heater"]["annual_kwh_saved"] == pytest.approx(1500.0)
+        assert rows["Water Heater"]["payback_years"] == pytest.approx(4200 / 300)
+        assert rows["All installs"]["net_cost"] == pytest.approx(21200.0)
+        assert rows["All installs"]["annual_kwh_saved"] == pytest.approx(6000.0)
+
+    def test_per_event_roi_without_costs(self):
+        from datetime import date
+
+        from src.analysis.cost import compute_per_event_roi
+        from src.data.schemas import EquipmentEvent
+
+        events = [EquipmentEvent("hp", "Heat Pump", date(2024, 11, 6))]
+        rows = compute_per_event_roi(
+            ["Baseline", "After Heat Pump"], events, {"Baseline": 10.0, "After Heat Pump": 5.0}, 0.2
+        )
+        assert rows[0]["net_cost"] is None and rows[0]["payback_years"] is None

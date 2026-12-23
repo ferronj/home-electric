@@ -31,9 +31,13 @@ class BayesianModel(ABC):
         if self.model is None:
             raise RuntimeError("Model not built. Call build() first.")
 
+        # PyMC 5 no longer stores pointwise log-likelihood by default; LOO needs it.
+        idata_kwargs = dict(kwargs.pop("idata_kwargs", None) or {})
+        idata_kwargs.setdefault("log_likelihood", True)
+
         with self.model:
             self.idata = pm.sample(
-                draws=draws, tune=tune, chains=chains, **kwargs
+                draws=draws, tune=tune, chains=chains, idata_kwargs=idata_kwargs, **kwargs
             )
         return self.idata
 

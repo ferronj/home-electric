@@ -123,6 +123,7 @@ def compute_savings_from_full_model_result(
     if temps.empty:
         return None
 
+    setpoint = float(params.get("setpoint", setpoint))
     period_names = list(periods.keys())
     before_name, after_name = period_names[0], period_names[-1]
     baseload_mean = float(params.get("baseload", {}).get("mean", 0.0))
@@ -189,3 +190,98 @@ def compute_cumulative_savings(
     after["daily_saving"] = baseline_daily_cost - after["daily_cost"]
     after["cumulative_saving"] = after["daily_saving"].cumsum()
     return after[["date", "daily_saving", "cumulative_saving"]].reset_index(drop=True)
+
+
+def _typical_year(temps: pd.Series, days: int = 365) -> tuple[pd.Series, float]:
+    """Return (temperature series, scale) used to annualize a usage sum."""
+    temps = temps.dropna().reset_index(drop=True)
+    if len(temps) >= days:
+        return temps.iloc[-days:].reset_index(drop=True), 1.0
+    return temps, days / len(temps)
+
+
+def annual_usage_by_period_from_full_model(
+    model_result: dict,
+    daily_df: pd.DataFrame,
+    setpoint: float = 60.0,
+) -> dict[str, float] | None:
+    """
+    Annual kWh each period's fitted parameters imply over the same weather year.
+
+    Keys keep the model's period order (chronological). Returns None when the
+    result isn't a usable full_temperature run.
+    """
+    if not model_result or model_result.get("type") != "full_temperature":
+        return None
+    params = model_result.get("params") or {}
+    periods = params.get("periods") or {}
+    if not periods or "temp_f" not in daily_df.columns:
+        return None
+    temps = daily_df["temp_f"].dropna()
+    if temps.empty:
+        return None
+
+    setpoint = float(params.get("setpoint", setpoint))
+    baseload = float(params.get("baseload", {}).get("mean", 0.0))
+    typical, scale = _typical_year(temps)
+    t = typical.to_numpy()
+    out = {}
+    for name, p in periods.items():
+        usage = np.where(
+            t < setpoint,
+            p["k_heat_mean"] * (setpoint - t) + baseload,
+            p["k_cool_mean"] * (t - setpoint) + baseload,
+        )
+        out[name] = float(usage.sum() * scale)
+    return out
+
+
+def compute_per_event_roi(
+    periods: list[str],
+    events: list,
+    annual_kwh_by_period: dict[str, float],
+    rate_per_kwh: float,
+) -> list[dict]:
+    """
+    Credit each install with only its own step change in annual usage.
+
+    `periods` must be chronological ("Baseline", "After A", "After B", ...).
+    Event k is credited with usage(period before it) - usage(its own period), and
+    its payback uses only its own net cost. A final "All installs" row compares
+    the first and last periods against the summed net cost.
+    """
+    rows = []
+    by_label = {f"After {e.label}": e for e in events}
+    total_cost = 0.0
+    for prev, cur in zip(periods[:-1], periods[1:]):
+        event = by_label.get(cur)
+        if event is None or prev not in annual_kwh_by_period or cur not in annual_kwh_by_period:
+            continue
+        kwh = annual_kwh_by_period[prev] - annual_kwh_by_period[cur]
+        cost_saved = kwh * rate_per_kwh
+        net_cost = event.net_cost if event.equipment_cost else None
+        if net_cost:
+            total_cost += net_cost
+        roi = compute_roi_payback(net_cost, cost_saved) if net_cost else None
+        rows.append({
+            "install": event.label,
+            "net_cost": net_cost,
+            "annual_kwh_saved": kwh,
+            "annual_cost_saved": cost_saved,
+            "payback_years": roi["simple_payback_years"] if roi else None,
+            "net_10yr": roi["total_savings_10yr"] if roi else None,
+        })
+
+    if len(rows) >= 2 and periods[0] in annual_kwh_by_period and periods[-1] in annual_kwh_by_period:
+        kwh = annual_kwh_by_period[periods[0]] - annual_kwh_by_period[periods[-1]]
+        cost_saved = kwh * rate_per_kwh
+        roi = compute_roi_payback(total_cost, cost_saved) if total_cost else None
+        rows.append({
+            "install": "All installs",
+            "net_cost": total_cost or None,
+            "annual_kwh_saved": kwh,
+            "annual_cost_saved": cost_saved,
+            "payback_years": roi["simple_payback_years"] if roi else None,
+            "net_10yr": roi["total_savings_10yr"] if roi else None,
+        })
+    return rows

@@ -1,5 +1,7 @@
 """Model diagnostics: convergence checks and model comparison."""
 
+import hashlib
+
 import arviz as az
 import numpy as np
 import pandas as pd
@@ -79,12 +81,54 @@ def generate_diagnostics_report(idata: az.InferenceData, model_name: str) -> dic
     }
 
 
+def observed_signature(idata: az.InferenceData) -> str | None:
+    """Hash of the observed data, so LOO only compares models fit to the same data."""
+    if "observed_data" not in idata.groups():
+        return None
+    h = hashlib.sha1()
+    for name in sorted(idata.observed_data.data_vars):
+        arr = np.ascontiguousarray(np.asarray(idata.observed_data[name].values, dtype=float))
+        h.update(name.encode())
+        h.update(str(arr.shape).encode())
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _log_likelihood_var(idata: az.InferenceData) -> str | None:
+    if "log_likelihood" not in idata.groups():
+        return None
+    names = list(idata.log_likelihood.data_vars)
+    return names[0] if len(names) == 1 else None
+
+
+def group_comparable_runs(idatas: dict[str, az.InferenceData]) -> list[list[str]]:
+    """Group run names whose models have log-likelihood and identical observed data."""
+    groups: dict[tuple, list[str]] = {}
+    for name, idata in idatas.items():
+        var = _log_likelihood_var(idata)
+        sig = observed_signature(idata)
+        if var is None or sig is None:
+            continue
+        groups.setdefault((sig, var), []).append(name)
+    return [names for names in groups.values() if len(names) >= 2]
+
+
 def model_comparison(
     idatas: dict[str, az.InferenceData],
 ) -> pd.DataFrame | None:
-    """Compare models using LOO. Returns comparison table or None if unavailable."""
+    """
+    Compare models using PSIS-LOO.
+
+    Returns None unless there are 2+ models that all carry pointwise log-likelihood
+    for the same observed data; LOO across different datasets is meaningless.
+    """
+    if len(idatas) < 2:
+        return None
+    vars_ = {_log_likelihood_var(i) for i in idatas.values()}
+    sigs = {observed_signature(i) for i in idatas.values()}
+    if None in vars_ or None in sigs or len(vars_) != 1 or len(sigs) != 1:
+        return None
     try:
-        compare_dict = {name: idata for name, idata in idatas.items()}
-        return az.compare(compare_dict)
+        return az.compare(dict(idatas), var_name=vars_.pop())
     except Exception:
         return None
