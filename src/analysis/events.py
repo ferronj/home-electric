@@ -9,6 +9,27 @@ from src.data.schemas import EquipmentEvent
 DEFAULT_EVENTS_PATH = Path("data/events.json")
 
 
+def _to_float(value) -> float | None:
+    """Coerce a JSON cost field to float.
+
+    Hand-edited events.json files can carry costs as strings ("17000", "$4,200"),
+    ints or null. Streamlit's number_input rejects anything but a float here, so
+    normalize at the boundary. Empty / null / non-positive values become None.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.replace("$", "").replace(",", "").strip()
+        if not cleaned:
+            return None
+        value = cleaned
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out > 0 else None
+
+
 def load_events(path: Path = DEFAULT_EVENTS_PATH) -> list[EquipmentEvent]:
     """Load events from JSON file. Returns empty list if file doesn't exist."""
     if not path.exists():
@@ -22,8 +43,8 @@ def load_events(path: Path = DEFAULT_EVENTS_PATH) -> list[EquipmentEvent]:
             name=e["name"],
             label=e["label"],
             date=date.fromisoformat(e["date"]),
-            equipment_cost=e.get("equipment_cost"),
-            rebates=e.get("rebates"),
+            equipment_cost=_to_float(e.get("equipment_cost")),
+            rebates=_to_float(e.get("rebates")),
             notes=e.get("notes"),
         )
         for e in data.get("events", [])

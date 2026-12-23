@@ -120,3 +120,17 @@ def interpolate_temperature_gaps(
     df["temp_f"] = temp_f_interp
 
     return df
+
+
+def period_order(df: pd.DataFrame, period_column: str = "period") -> list[str]:
+    """
+    Return period labels in chronological order (by each period's first date).
+
+    "Baseline" comes first, then each "After {event}" in install order. Never sort
+    period labels alphabetically: "After ..." sorts before "Baseline", which flips
+    every before/after comparison downstream.
+    """
+    if period_column not in df.columns or df.empty:
+        return []
+    first_seen = df.groupby(period_column)["date"].min().sort_values()
+    return list(first_seen.index)

@@ -6,11 +6,13 @@ import streamlit as st
 
 from app.components.kpi_cards import render_kpi_row
 from src.analysis.cost import (
+    annual_usage_by_period_from_full_model,
     compute_cumulative_savings,
-    compute_roi_payback,
+    compute_per_event_roi,
     compute_savings_from_full_model_result,
     estimate_annual_savings,
 )
+from src.data.cleaning import period_order
 from src.analysis.daily_usage import (
     compute_heating_cooling_degree_days,
     compute_period_statistics,
@@ -42,14 +44,11 @@ def render_dashboard(app_state: dict):
     # --- KPI ROW ---
     stats = compute_period_statistics(display_df)
     change = None
-    periods = list(stats.keys())
-    # Ensure Baseline is first
-    if "Baseline" in periods:
-        periods = ["Baseline"] + [p for p in periods if p != "Baseline"]
+    periods = period_order(display_df) or list(stats.keys())
     if len(periods) >= 2:
         change = compute_usage_change(stats, periods[0], periods[-1])
 
-    render_kpi_row(stats, change, rate=config.electricity_rate)
+    render_kpi_row(stats, change, rate=config.electricity_rate, periods=periods)
 
     st.divider()
 
@@ -159,40 +158,56 @@ def render_dashboard(app_state: dict):
                 )
 
         with col_roi:
-            # Find the most recent event with a cost
-            cost_events = [e for e in events if e.equipment_cost and e.equipment_cost > 0]
-            if cost_events:
-                latest = cost_events[-1]
-                # Prefer the temp-normalized number for ROI when it's available
-                annual_cost_for_roi = (
-                    norm["annual_cost_saved"] if norm else savings["annual_cost_saved"]
+            # Credit each install with its own step change only (see compute_per_event_roi).
+            annual_by_period = None
+            if norm:
+                annual_by_period = annual_usage_by_period_from_full_model(
+                    st.session_state.get("model_result"), display_df
                 )
-                roi = compute_roi_payback(latest.net_cost, annual_cost_for_roi)
-                source = "Bayesian" if norm else "simple"
-                st.markdown(f"**ROI for {latest.label}** _({source} savings)_")
-                st.markdown(f"- Net equipment cost: **${latest.net_cost:,.0f}**")
-                if roi["simple_payback_years"] < 100:
-                    st.markdown(
-                        f"- Payback period: **{roi['simple_payback_years']:.1f} years**"
-                    )
-                else:
-                    st.markdown("- Payback period: **N/A** (savings too low)")
-                st.markdown(f"- 10-year net savings: **${roi['total_savings_10yr']:,.0f}**")
+            source = "Bayesian" if annual_by_period else "simple"
+            if not annual_by_period:
+                annual_by_period = {p: stats[p]["mean_daily_kwh"] * 365 for p in periods}
+            roi_rows = compute_per_event_roi(periods, events, annual_by_period, rate)
+
+            if any(r["net_cost"] for r in roi_rows):
+                st.markdown(f"**ROI by install** _({source} savings)_")
+                table = pd.DataFrame([
+                    {
+                        "Install": r["install"],
+                        "Net cost ($)": r["net_cost"],
+                        "Annual savings ($)": round(r["annual_cost_saved"], 0),
+                        "Payback (yr)": (
+                            round(r["payback_years"], 1)
+                            if r["payback_years"] is not None and r["payback_years"] < 100
+                            else None
+                        ),
+                        "10-yr net ($)": (
+                            round(r["net_10yr"], 0) if r["net_10yr"] is not None else None
+                        ),
+                    }
+                    for r in roi_rows
+                ]).set_index("Install")
+                st.dataframe(table, use_container_width=True)
+                st.caption(
+                    "Each install is credited only with the change from the period "
+                    "before it. Blank payback means savings are zero or negative."
+                )
             else:
                 st.caption("Add equipment cost to events for ROI analysis.")
 
-        # Cumulative savings chart
+        # Cumulative savings since the first install, against all install costs
         if events:
-            latest_event = sorted(events, key=lambda e: e.date)[-1]
+            first_event = sorted(events, key=lambda e: e.date)[0]
             baseline_cost = stats[periods[0]]["mean_daily_cost"]
             savings_df = compute_cumulative_savings(
-                display_df, pd.Timestamp(latest_event.date), baseline_cost
+                display_df, pd.Timestamp(first_event.date), baseline_cost
             )
+            total_net_cost = sum(e.net_cost for e in events if e.equipment_cost) or None
             if not savings_df.empty:
                 fig_cum = plot_cumulative_savings(
                     savings_df,
-                    latest_event.label,
-                    equipment_cost=latest_event.net_cost if latest_event.equipment_cost else None,
+                    "all installs",
+                    equipment_cost=total_net_cost,
                 )
                 st.plotly_chart(fig_cum, use_container_width=True)
 

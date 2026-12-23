@@ -3,14 +3,21 @@
 import streamlit as st
 
 
-def render_kpi_row(stats: dict, change: dict | None = None, rate: float = 0.154):
-    """Render a row of KPI metric cards."""
-    periods = list(stats.keys())
+def render_kpi_row(
+    stats: dict,
+    change: dict | None = None,
+    rate: float = 0.154,
+    periods: list[str] | None = None,
+):
+    """Render a row of KPI metric cards.
+
+    `periods` must be in chronological order (see src.data.cleaning.period_order);
+    the first is treated as "before" and the last as "after".
+    """
+    periods = periods or list(stats.keys())
 
     if len(periods) >= 2:
-        # Baseline always comes first
-        before_key = "Baseline" if "Baseline" in periods else periods[0]
-        after_key = [p for p in periods if p != before_key][-1]
+        before_key, after_key = periods[0], periods[-1]
         before = stats[before_key]
         after = stats[after_key]
 

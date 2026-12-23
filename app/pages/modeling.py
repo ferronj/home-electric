@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+from src.data.cleaning import period_order
+
 _DISABLED_ENV = os.getenv("STREAMLIT_DISABLE_MODELING", "").lower() in ("1", "true", "yes")
 _IMPORT_ERROR: Exception | None = None
 
@@ -21,6 +23,7 @@ else:
             check_rhat,
             count_divergences,
             generate_diagnostics_report,
+            group_comparable_runs,
             model_comparison,
         )
         from src.viz.model_plots import plot_trace, plot_posterior, plot_piecewise_fit
@@ -85,7 +88,7 @@ def render_modeling(app_state: dict):
 
                 st.session_state["model_result"] = result
                 runs = st.session_state.setdefault("model_runs", {})
-                runs[result["type"]] = result
+                runs[_run_label(result, setpoint)] = result
                 st.success("Model sampling complete!")
             except MemoryError as e:
                 st.error(
@@ -103,10 +106,17 @@ def render_modeling(app_state: dict):
         result = st.session_state["model_result"]
         _display_results(result, merged_df, config)
 
-    # Side-by-side LOO comparison once 2+ different models have been run
+    # LOO comparison for runs fit to the same data (e.g. one model at two setpoints)
     runs = st.session_state.get("model_runs", {})
     if len(runs) >= 2:
         _render_model_comparison(runs)
+
+
+def _run_label(result: dict, setpoint: float) -> str:
+    """Registry key: model type, plus setpoint for the temperature models."""
+    if result["type"] == "simple_normal":
+        return "simple_normal"
+    return f"{result['type']} @ {setpoint}F"
 
 
 def _render_disabled_banner():
@@ -134,7 +144,7 @@ def _run_simple_normal(df, draws, chains):
     """Run simple normal model."""
     # Pivot to before/after columns
     model_data = df.groupby(["temp_f", "period"])["usage_kwh"].mean().reset_index()
-    periods = sorted(model_data["period"].unique())
+    periods = period_order(df)
 
     if len(periods) < 2:
         raise ValueError("Need at least 2 periods (before/after an event) for this model.")
@@ -157,7 +167,7 @@ def _run_simple_normal(df, draws, chains):
 
 def _run_piecewise(df, setpoint, draws, chains):
     """Run piecewise linear model on baseline period only."""
-    baseline = df[df["period"] == df["period"].unique()[0]]
+    baseline = df[df["period"] == period_order(df)[0]]
     if baseline.empty:
         baseline = df
 
@@ -182,7 +192,7 @@ def _run_piecewise(df, setpoint, draws, chains):
 def _run_full_model(df, setpoint, draws, chains):
     """Run full temperature model with separate params per period."""
     model_data = df.groupby(["temp_f", "period"])["usage_kwh"].mean().reset_index()
-    periods = sorted(model_data["period"].unique())
+    periods = period_order(df)
 
     if len(periods) < 2:
         raise ValueError("Need at least 2 periods for the full model.")
@@ -327,15 +337,23 @@ def _display_results(result, merged_df, config):
 
 
 def _render_model_comparison(runs: dict):
-    """Render LOO model comparison once 2+ different models have run."""
+    """Render LOO comparison for each group of runs fit to identical data."""
     st.divider()
     st.subheader("Model Comparison (LOO)")
     idatas = {name: run["model"].idata for name, run in runs.items()}
-    table = model_comparison(idatas)
-    if table is None:
-        st.info("LOO comparison unavailable for the current set of models.")
+    groups = group_comparable_runs(idatas)
+    if not groups:
+        st.info(
+            "LOO only compares models fit to the same observations. Run the same "
+            "temperature model at two or more setpoints to compare them."
+        )
         return
-    st.dataframe(table, use_container_width=True)
+    for names in groups:
+        table = model_comparison({n: idatas[n] for n in names})
+        if table is None:
+            st.info(f"LOO comparison failed for: {', '.join(names)}")
+            continue
+        st.dataframe(table, use_container_width=True)
     st.caption(
         "Higher elpd_loo is better. `weight` is the LOO model-stacking weight; "
         "`p_loo` is the effective number of parameters."

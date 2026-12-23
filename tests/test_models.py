@@ -106,3 +106,21 @@ class TestDiagnostics:
         assert "model_name" in report
         assert "convergence_ok" in report
         assert isinstance(report["warnings"], list)
+
+
+class TestLogLikelihood:
+    def test_sample_stores_log_likelihood_and_loo_runs(self, synthetic_temp_usage):
+        """Two setpoints on the same data must produce a LOO table (was always None)."""
+        from src.models.diagnostics import model_comparison
+
+        temps, usage = synthetic_temp_usage
+        idatas = {}
+        for sp in (55.0, 60.0):
+            model = PiecewiseLinearModel()
+            model.build(temp_obs=temps, usage_obs=usage, setpoint=sp)
+            model.sample(draws=200, tune=200, chains=2, progressbar=False)
+            assert "log_likelihood" in model.idata.groups()
+            idatas[f"sp{sp}"] = model.idata
+        table = model_comparison(idatas)
+        assert table is not None
+        assert table.index[0] == "sp60.0"  # data were generated at 60F
