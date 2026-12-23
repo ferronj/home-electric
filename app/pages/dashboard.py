@@ -1,17 +1,20 @@
 """Dashboard tab: KPIs, time series, distributions, cost analysis."""
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
 from app.components.kpi_cards import render_kpi_row
 from src.analysis.cost import (
-    annual_usage_by_period_from_full_model,
     compute_cumulative_savings,
     compute_per_event_roi,
-    compute_savings_from_full_model_result,
     estimate_annual_savings,
 )
+from src.analysis.savings import (
+    counterfactual_savings,
+    format_savings_table,
+    per_install_savings,
+)
+from src.viz.model_plots import plot_counterfactual
 from src.data.cleaning import period_order
 from src.analysis.daily_usage import (
     compute_heating_cooling_degree_days,
@@ -116,103 +119,83 @@ def render_dashboard(app_state: dict):
             "kWh/CDD covers cooling-side efficiency (less meaningful when cooling load is small)."
         )
 
-    # Per-event savings and ROI
+    # Per-install savings and ROI
     if len(periods) >= 2 and change:
         rate = config.electricity_rate
-        savings = estimate_annual_savings(stats[periods[0]], stats[periods[-1]], rate)
-
-        # If a Full Temperature model has been run this session, compute the
-        # temperature-normalized savings — this is the corrected headline number
-        # the project's CLAUDE.md flags the naive comparison as misleading for.
-        norm = None
-        if "temp_f" in display_df.columns:
-            model_result = st.session_state.get("model_result")
-            norm = compute_savings_from_full_model_result(
-                model_result, display_df, rate_per_kwh=rate
-            )
-
-        col_sav, col_roi = st.columns(2)
-
-        with col_sav:
-            st.markdown("**Projected Annual Savings (simple comparison)**")
-            st.markdown(f"- Energy: **{savings['annual_kwh_saved']:.0f} kWh/year**")
-            st.markdown(f"- Cost: **${savings['annual_cost_saved']:.0f}/year**")
-            st.markdown(f"- Monthly: **${savings['monthly_cost_saved']:.0f}/month**")
-            after_days = stats[periods[-1]]["count"]
-            if after_days < 90:
-                st.caption(
-                    f"Note: Only {after_days} days of post-install data. "
-                    "Seasonal differences may skew this estimate. "
-                    "Use the Bayesian Modeling tab for temperature-normalized analysis."
-                )
-
-            if norm:
-                st.markdown("**Temperature-Normalized Annual Savings (Bayesian)**")
-                st.markdown(f"- Energy: **{norm['annual_kwh_saved']:.0f} kWh/year**")
-                st.markdown(f"- Cost: **${norm['annual_cost_saved']:.0f}/year**")
-                st.markdown(f"- Monthly: **${norm['annual_cost_saved'] / 12:.0f}/month**")
-                st.caption(
-                    f"From Full Temperature model posterior means "
-                    f"({norm['before_period']} → {norm['after_period']}), "
-                    f"applied to {norm['n_temp_days_used']} days of historical temps."
-                )
-
-        with col_roi:
-            # Credit each install with its own step change only (see compute_per_event_roi).
-            annual_by_period = None
-            if norm:
-                annual_by_period = annual_usage_by_period_from_full_model(
-                    st.session_state.get("model_result"), display_df
-                )
-            source = "Bayesian" if annual_by_period else "simple"
-            if not annual_by_period:
-                annual_by_period = {p: stats[p]["mean_daily_kwh"] * 365 for p in periods}
-            roi_rows = compute_per_event_roi(periods, events, annual_by_period, rate)
-
-            if any(r["net_cost"] for r in roi_rows):
-                st.markdown(f"**ROI by install** _({source} savings)_")
-                table = pd.DataFrame([
-                    {
-                        "Install": r["install"],
-                        "Net cost ($)": r["net_cost"],
-                        "Annual savings ($)": round(r["annual_cost_saved"], 0),
-                        "Payback (yr)": (
-                            round(r["payback_years"], 1)
-                            if r["payback_years"] is not None and r["payback_years"] < 100
-                            else None
-                        ),
-                        "10-yr net ($)": (
-                            round(r["net_10yr"], 0) if r["net_10yr"] is not None else None
-                        ),
-                    }
-                    for r in roi_rows
-                ]).set_index("Install")
-                st.dataframe(table, use_container_width=True)
-                st.caption(
-                    "Each install is credited only with the change from the period "
-                    "before it. Blank payback means savings are zero or negative."
-                )
-            else:
-                st.caption("Add equipment cost to events for ROI analysis.")
-
-        # Cumulative savings since the first install, against all install costs
-        if events:
-            first_event = sorted(events, key=lambda e: e.date)[0]
-            baseline_cost = stats[periods[0]]["mean_daily_cost"]
-            savings_df = compute_cumulative_savings(
-                display_df, pd.Timestamp(first_event.date), baseline_cost
-            )
-            total_net_cost = sum(e.net_cost for e in events if e.equipment_cost) or None
-            if not savings_df.empty:
-                fig_cum = plot_cumulative_savings(
-                    savings_df,
-                    "all installs",
-                    equipment_cost=total_net_cost,
-                )
-                st.plotly_chart(fig_cum, use_container_width=True)
+        fit = st.session_state.get("energy_fit")
+        if fit:
+            _render_model_savings(fit, events, rate)
+        else:
+            _render_simple_savings(stats, periods, events, rate, display_df)
 
     # --- RAW DATA ---
     with st.expander("Raw Daily Data"):
         st.dataframe(display_df, use_container_width=True)
         csv = display_df.to_csv(index=False)
         st.download_button("Download CSV", csv, "daily_usage.csv", "text/csv")
+
+
+def _render_model_savings(fit: dict, events: list, rate: float):
+    """Weather-normalized savings and payback from the energy model, with ranges."""
+    inputs, draws, year = fit["inputs"], fit["draws"], fit["year"]
+    table = per_install_savings(draws, inputs.periods, events, year, rate)
+    st.markdown("**Savings per install** _(energy model, weather-normalized)_")
+    if not table.empty:
+        st.dataframe(format_savings_table(table), use_container_width=True)
+    st.caption(
+        f"Typical year: {year.label}. Median with 90% credible interval at "
+        f"${rate:.3f}/kWh. Each install is credited only with the change from the period "
+        "before it."
+    )
+    cf = counterfactual_savings(draws, inputs, rate)
+    if not cf.empty:
+        total_cost = sum(e.net_cost for e in events if e.equipment_cost) or None
+        st.plotly_chart(plot_counterfactual(cf, total_cost), use_container_width=True)
+
+
+def _render_simple_savings(stats, periods, events, rate, display_df):
+    """Period-mean comparison. Confounded by weather; the energy model corrects for it."""
+    savings = estimate_annual_savings(stats[periods[0]], stats[periods[-1]], rate)
+    col_sav, col_roi = st.columns(2)
+    with col_sav:
+        st.markdown("**Projected annual savings** _(simple comparison of period means)_")
+        st.markdown(f"- Energy: **{savings['annual_kwh_saved']:.0f} kWh/year**")
+        st.markdown(f"- Cost: **${savings['annual_cost_saved']:.0f}/year**")
+        st.caption(
+            "Not adjusted for weather: a mild winter after an install looks like savings. "
+            "Fit the energy model on the Bayesian Modeling tab for weather-normalized "
+            "savings with uncertainty."
+        )
+    with col_roi:
+        annual = {p: stats[p]["mean_daily_kwh"] * 365 for p in periods}
+        roi_rows = compute_per_event_roi(periods, events, annual, rate)
+        if any(r["net_cost"] for r in roi_rows):
+            st.markdown("**ROI by install** _(simple comparison)_")
+            table = pd.DataFrame([
+                {
+                    "Install": r["install"],
+                    "Net cost ($)": r["net_cost"],
+                    "Annual savings ($)": round(r["annual_cost_saved"], 0),
+                    "Payback (yr)": (
+                        round(r["payback_years"], 1)
+                        if r["payback_years"] is not None and r["payback_years"] < 100
+                        else None
+                    ),
+                }
+                for r in roi_rows
+            ]).set_index("Install")
+            st.dataframe(table, use_container_width=True)
+        else:
+            st.caption("Add equipment cost to events for ROI analysis.")
+
+    if events:
+        first_event = sorted(events, key=lambda e: e.date)[0]
+        savings_df = compute_cumulative_savings(
+            display_df, pd.Timestamp(first_event.date), stats[periods[0]]["mean_daily_cost"]
+        )
+        total_net_cost = sum(e.net_cost for e in events if e.equipment_cost) or None
+        if not savings_df.empty:
+            st.plotly_chart(
+                plot_cumulative_savings(savings_df, "all installs", equipment_cost=total_net_cost),
+                use_container_width=True,
+            )

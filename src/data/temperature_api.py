@@ -133,3 +133,88 @@ def get_missing_temperature_dates(
     ranges.append((range_start, prev))
 
     return ranges
+
+
+def fetch_hourly_temperature(
+    latitude: float,
+    longitude: float,
+    start_date: date,
+    end_date: date,
+    timezone: str = "America/Los_Angeles",
+) -> pd.DataFrame:
+    """
+    Fetch hourly 2 m temperature from Open-Meteo (local time).
+
+    Archive API for anything older than 7 days, Forecast API (past_days) for the
+    rest. Returns columns time, temp_c, temp_f.
+    """
+    today = date.today()
+    archive_cutoff = today - timedelta(days=7)
+    frames = []
+    if start_date < archive_cutoff:
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "start_date": start_date.isoformat(),
+            "end_date": min(end_date, archive_cutoff).isoformat(),
+            "hourly": "temperature_2m",
+            "timezone": timezone,
+        }
+        resp = requests.get(ARCHIVE_URL, params=params, timeout=60)
+        resp.raise_for_status()
+        frames.append(_parse_hourly(resp.json()))
+    if end_date >= archive_cutoff:
+        recent_start = max(start_date, archive_cutoff)
+        params = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "hourly": "temperature_2m",
+            "past_days": min((today - recent_start).days + 1, 92),
+            "forecast_days": 1,
+            "timezone": timezone,
+        }
+        resp = requests.get(FORECAST_URL, params=params, timeout=60)
+        resp.raise_for_status()
+        frames.append(_parse_hourly(resp.json()))
+
+    if not frames:
+        return pd.DataFrame(columns=["time", "temp_c", "temp_f"])
+    out = pd.concat(frames, ignore_index=True).drop_duplicates("time", keep="last")
+    out = out[
+        (out["time"] >= pd.Timestamp(start_date))
+        & (out["time"] < pd.Timestamp(end_date) + pd.Timedelta(days=1))
+    ]
+    return out.sort_values("time").reset_index(drop=True)
+
+
+def _parse_hourly(data: dict) -> pd.DataFrame:
+    hourly = data.get("hourly", {})
+    df = pd.DataFrame({
+        "time": pd.to_datetime(hourly.get("time", [])),
+        "temp_c": pd.to_numeric(pd.Series(hourly.get("temperature_2m", [])), errors="coerce"),
+    })
+    df["temp_f"] = df["temp_c"] * 9 / 5 + 32
+    return df
+
+
+def daily_from_hourly(hourly: pd.DataFrame) -> pd.DataFrame:
+    """Daily mean temperature from hourly readings: columns date, temp_c, temp_f."""
+    if hourly.empty:
+        return pd.DataFrame(columns=["date", "temp_c", "temp_f"])
+    df = hourly.dropna(subset=["temp_c"]).copy()
+    df["date"] = pd.to_datetime(df["time"]).dt.normalize()
+    daily = df.groupby("date")[["temp_c", "temp_f"]].mean().reset_index()
+    return daily
+
+
+def fetch_normal_year_temperature(
+    latitude: float,
+    longitude: float,
+    years: int = 10,
+    timezone: str = "America/Los_Angeles",
+) -> pd.DataFrame:
+    """Hourly temperatures for the last `years` full calendar years (weather normal)."""
+    last = date.today().year - 1
+    return fetch_hourly_temperature(
+        latitude, longitude, date(last - years + 1, 1, 1), date(last, 12, 31), timezone
+    )

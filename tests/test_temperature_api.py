@@ -63,3 +63,33 @@ def test_get_missing_with_nan_temp():
     ranges = get_missing_temperature_dates(temp_df, usage_df)
     assert len(ranges) == 1
     assert ranges[0] == (date(2024, 1, 13), date(2024, 1, 13))
+
+
+def test_parse_hourly_and_daily_mean():
+    from src.data.temperature_api import _parse_hourly, daily_from_hourly
+
+    data = {"hourly": {
+        "time": ["2024-01-12T00:00", "2024-01-12T12:00", "2024-01-13T00:00"],
+        "temperature_2m": [0.0, 10.0, None],
+    }}
+    hourly = _parse_hourly(data)
+    assert list(hourly.columns) == ["time", "temp_c", "temp_f"]
+    assert hourly["temp_f"].iloc[1] == 50.0
+    daily = daily_from_hourly(hourly)
+    assert len(daily) == 1  # the all-missing day drops out
+    assert daily["temp_c"].iloc[0] == 5.0
+
+
+def test_fetch_hourly_uses_archive_for_old_dates():
+    from src.data.temperature_api import fetch_hourly_temperature
+
+    resp = MagicMock()
+    resp.json.return_value = {"hourly": {
+        "time": [f"2020-06-01T{h:02d}:00" for h in range(24)],
+        "temperature_2m": [15.0] * 24,
+    }}
+    with patch("src.data.temperature_api.requests.get", return_value=resp) as get:
+        out = fetch_hourly_temperature(45.5, -122.7, date(2020, 6, 1), date(2020, 6, 1))
+    assert get.call_count == 1
+    assert get.call_args.kwargs["params"]["hourly"] == "temperature_2m"
+    assert len(out) == 24
